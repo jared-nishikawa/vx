@@ -119,6 +119,9 @@ pub struct Editor {
     /// A text panel (such as a diff preview) shown over everything else.
     pub panel: Option<Panel>,
     pub last_shell: Option<String>,
+    /// The shell pane (`<leader>o`) is up: its prompt comes back after
+    /// every command until Esc.
+    pub shell_pane: bool,
     /// The jump list: places the last command's output pointed at.
     pub places: Vec<Place>,
     pub place_at: Option<usize>,
@@ -187,6 +190,7 @@ impl Editor {
             overlay: false,
             panel: None,
             last_shell: None,
+            shell_pane: false,
             places: Vec::new(),
             place_at: None,
             lsp: Vec::new(),
@@ -597,7 +601,11 @@ impl Editor {
         if self.picker.is_some() {
             return self.picker_key(k);
         }
-        if (self.overlay || self.panel.is_some()) && self.overlay_key(k) {
+        // While a command is being typed under the output, only the keys
+        // the prompt has no use for scroll it.
+        let typing = self.mode == Mode::Command;
+        let scrolls = matches!(k, Key::PageUp | Key::PageDown | Key::Ctrl('b' | 'f' | 'y' | 'e'));
+        if (self.overlay || self.panel.is_some()) && (!typing || scrolls) && self.overlay_key(k) {
             return;
         }
         if self.tree_focus && self.mode == Mode::Normal && self.tree.is_some() {

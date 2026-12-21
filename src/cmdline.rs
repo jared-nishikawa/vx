@@ -33,6 +33,7 @@ impl Editor {
             origin: (self.win().cur, self.win().top),
         });
         self.mode = Mode::Command;
+        self.shell_pane = false;
     }
 
     fn close_cmdline(&mut self) -> Option<CmdLine> {
@@ -48,7 +49,23 @@ impl Editor {
             return;
         };
         self.wild = None;
+        // The shell pane stays until Esc: its prompt survives an empty
+        // Backspace, and Ctrl-c stops a running command first.
+        let pane = kind == '!' && self.shell_pane;
+        let running = self.job.as_ref().is_some_and(|j| j.running());
+        let empty = self.cmd.as_ref().is_some_and(|c| c.text.is_empty());
         match key {
+            Key::Ctrl('c') if pane && running => {
+                if let Some(j) = &self.job {
+                    j.kill();
+                }
+            }
+            Key::Backspace if pane && empty => {}
+            Key::Esc | Key::Ctrl('c') if pane => {
+                self.close_cmdline();
+                self.overlay = false;
+                self.shell_pane = false;
+            }
             Key::Esc | Key::Ctrl('c') => self.cancel_cmdline(),
             Key::Enter => {
                 let Some(c) = self.close_cmdline() else { return };
@@ -71,7 +88,15 @@ impl Editor {
                 if kind == ':' {
                     self.exec_ex(&c.text);
                 } else if kind == '!' {
-                    self.run_shell(&c.text);
+                    // Enter on an empty prompt just puts it away.
+                    if !c.text.trim().is_empty() {
+                        self.run_shell(&c.text);
+                    }
+                    // In the shell pane the prompt is ready again at once.
+                    if pane {
+                        self.open_cmdline('!', "");
+                        self.shell_pane = true;
+                    }
                 } else {
                     self.win_mut().cur = c.origin.0;
                     self.win_mut().top = c.origin.1;

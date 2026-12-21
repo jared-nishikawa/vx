@@ -395,13 +395,13 @@ impl Editor {
         }
     }
 
-    /// `<leader>o`: show the last command's output again.
+    /// `<leader>o`: show the last command's output again, with a prompt
+    /// under it ready for the next command.
     pub fn show_output(&mut self) {
-        if self.job.is_some() {
-            self.overlay = true;
-        } else {
-            self.error("No command has been run yet");
-        }
+        // With nothing run yet there is only the prompt.
+        self.overlay = self.job.is_some();
+        self.open_cmdline('!', "");
+        self.shell_pane = true;
     }
 
     /// Rows the overlay's text area can use.

@@ -1538,9 +1538,54 @@ fn shell_command_runs_and_shows_output() {
     assert_eq!(text(&e), "text");
     assert!(render::render(&e).line(23).contains("✗ echo hello; echo oops >&2; exit… exit 3"));
 
-    // <leader>o brings it back; `:` closes it and starts a command.
+    // <leader>o brings it back with a prompt for the next command
+    // under it.
     e.feed("<Space>o");
     assert!(e.overlay);
+    assert_eq!(e.mode, Mode::Command);
+    assert_eq!(e.cmd.as_ref().unwrap().kind, '!');
+    let f = render::render(&e);
+    assert_eq!(f.line(22), " oops");
+    assert_eq!(f.line(23), "!");
+    assert_eq!(f.cursor, Some((1, 23)));
+    // What is typed goes to the prompt, not to the panel's scroll keys.
+    e.feed("echo jk<CR>");
+    // The prompt is back at once, and stays through command after
+    // command, empty Enters and Backspace.
+    assert_eq!((e.mode, e.cmd.as_ref().unwrap().text.as_str()), (Mode::Command, ""));
+    finish(&mut e, &rx);
+    assert_eq!(output(&e), ["jk"]);
+    e.feed("<CR><BS>echo two<CR>");
+    finish(&mut e, &rx);
+    assert_eq!(output(&e), ["two"]);
+    assert!(e.overlay && e.mode == Mode::Command);
+    assert_eq!(render::render(&e).line(23), "!");
+    // History still works there.
+    e.feed("<Up><Up>");
+    assert_eq!(e.cmd.as_ref().unwrap().text, "echo jk");
+    // Page keys scroll the output while typing.
+    e.feed("<C-u>seq 1 100<CR>");
+    finish(&mut e, &rx);
+    e.feed("ec<PageUp>");
+    assert!(e.job.as_ref().unwrap().scroll > 0);
+    assert_eq!(e.cmd.as_ref().unwrap().text, "ec");
+
+    // A second command while one runs is refused, visibly; Ctrl-c stops
+    // the running one and leaves the pane up.
+    e.feed("<C-u>sleep 30<CR>echo no<CR>");
+    assert!(render::render(&e).line(23).contains("still running"));
+    e.feed("<C-c>");
+    finish(&mut e, &rx);
+    assert!(e.overlay && e.mode == Mode::Command);
+    // Only Esc closes the pane, prompt and output together.
+    e.feed("<Esc>");
+    assert!(!e.overlay && e.mode == Mode::Normal && !e.shell_pane);
+    assert_eq!(text(&e), "text");
+
+    // A command from `!` or `:!` is not the pane: the prompt goes away.
+    e.feed("!echo three<CR>");
+    finish(&mut e, &rx);
+    assert!(e.overlay && e.mode == Mode::Normal);
     e.feed(":");
     assert!(!e.overlay);
     assert_eq!(e.mode, Mode::Command);
@@ -1581,7 +1626,20 @@ fn shell_rerun_and_stop() {
     let (mut e, rx) = shell_ed("");
     e.feed("<Space>r");
     assert!(e.job.is_none());
-    e.feed(":!echo zero<CR>");
+    // With nothing run yet, <leader>o (and a bare `:!`) is just a prompt.
+    for keys in ["<Space>o", ":!<CR>"] {
+        e.feed(keys);
+        assert!(!e.overlay && e.msg.is_none());
+        assert_eq!((e.mode, e.cmd.as_ref().unwrap().kind), (Mode::Command, '!'));
+        e.feed("<CR>");
+        assert_eq!(e.mode, Mode::Command);
+        e.feed("<Esc>");
+        assert_eq!(e.mode, Mode::Normal);
+    }
+    e.feed("<Space>oecho zero<CR>");
+    finish(&mut e, &rx);
+    assert_eq!(output(&e), ["zero"]);
+    e.feed("<Esc>:!echo zero<CR>");
     finish(&mut e, &rx);
     assert_eq!(output(&e), ["zero"]);
     e.feed("<Esc>!echo one<CR>");

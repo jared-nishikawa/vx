@@ -370,6 +370,10 @@ fn status_line(ed: &Editor, f: &mut Frame) {
         let visible: String = shown.chars().skip(skip).collect();
         let x = f.text(0, y, &visible, TEXT);
         f.cursor = Some((x as u16, y as u16));
+        // A command the shell pane refused says why beside the prompt.
+        if let Some((msg, true)) = &ed.msg {
+            f.text(x + 2, y, msg, Style::fg(RED));
+        }
         return;
     }
     if let Some(p) = ed.tree.as_ref().filter(|_| ed.tree_focus).and_then(|t| t.prompt.as_ref()) {
@@ -545,7 +549,7 @@ fn bottom_panel(ed: &Editor, f: &mut Frame, v: PanelView) {
     f.fill(top, OVERLAY_TITLE);
     let x = f.text(1, top, &format!("{} ", v.title), OVERLAY_TITLE.bold());
     let x = f.text(x + 1, top, &v.state, Style { fg: Some(v.colour), ..OVERLAY_TITLE });
-    let mut hint = String::from("j/k scroll · any other key closes ");
+    let mut hint = String::from(if ed.mode == Mode::Command { if ed.shell_pane { "PgUp/PgDn scroll · Esc closes " } else { "PgUp/PgDn scroll · Esc puts the prompt away " } } else { "j/k scroll · any other key closes " });
     if v.scroll > 0 {
         hint = format!("↑{} lines · {hint}", v.scroll);
     }
@@ -562,7 +566,10 @@ fn bottom_panel(ed: &Editor, f: &mut Frame, v: PanelView) {
         f.fill(y, OVERLAY);
         f.text(1, y, row, *style);
     }
-    f.cursor = None;
+    // The cursor stays only for a command being typed underneath.
+    if ed.mode != Mode::Command {
+        f.cursor = None;
+    }
 }
 
 fn output_overlay(ed: &Editor, f: &mut Frame, job: &Job) {
