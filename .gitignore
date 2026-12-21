@@ -1,0 +1,7 @@
+/target
+/*.md
+!README.md
+*.vim
+test
+vim_history
+vimrc
