@@ -4,16 +4,17 @@ mod editor;
 mod exec;
 mod git;
 mod insert;
-mod job;
 mod key;
 mod layout;
 mod lsp;
 mod motion;
+mod panel;
 mod parse;
 mod picker;
 mod render;
 mod search;
 mod syntax;
+mod term;
 #[cfg(test)]
 mod tests;
 mod text;
@@ -22,7 +23,7 @@ mod visual;
 mod window;
 
 use crossterm::cursor::{Hide, MoveTo, SetCursorStyle, Show};
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste};
+use crossterm::event::{self, DisableBracketedPaste, DisableFocusChange, EnableBracketedPaste, EnableFocusChange};
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor};
 use crossterm::terminal::{self, BeginSynchronizedUpdate, EndSynchronizedUpdate, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
@@ -111,11 +112,11 @@ fn session_file() -> Option<PathBuf> {
 
 fn enter_terminal() -> io::Result<()> {
     terminal::enable_raw_mode()?;
-    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste)
+    execute!(io::stdout(), EnterAlternateScreen, EnableBracketedPaste, EnableFocusChange)
 }
 
 fn leave_terminal() {
-    let _ = execute!(io::stdout(), DisableBracketedPaste, SetCursorStyle::DefaultUserShape, Show, LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), DisableFocusChange, DisableBracketedPaste, SetCursorStyle::DefaultUserShape, Show, LeaveAlternateScreen);
     let _ = terminal::disable_raw_mode();
 }
 
@@ -141,6 +142,7 @@ fn run(ed: &mut Editor) -> io::Result<()> {
                 event::Event::Key(k) => key::Key::from_event(k).into_iter().map(Event::Key).collect(),
                 event::Event::Paste(s) => vec![Event::Paste(s)],
                 event::Event::Resize(w, h) => vec![Event::Resize(w, h)],
+                event::Event::FocusGained => vec![Event::Focus],
                 _ => continue,
             };
             for ev in events {
@@ -160,17 +162,7 @@ fn run(ed: &mut Editor) -> io::Result<()> {
         }
         prev = Some(frame);
 
-        // While a command runs, wake up regularly to update its timer.
-        let ev = if ed.job.as_ref().is_some_and(|j| j.running()) {
-            match rx.recv_timeout(std::time::Duration::from_millis(500)) {
-                Ok(ev) => ev,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(mpsc::RecvTimeoutError::Disconnected) => break Ok(()),
-            }
-        } else {
-            let Ok(ev) = rx.recv() else { break Ok(()) };
-            ev
-        };
+        let Ok(ev) = rx.recv() else { break Ok(()) };
         ed.handle(ev);
         // Drain whatever else is queued before drawing again.
         while let Ok(ev) = rx.try_recv() {
@@ -201,10 +193,15 @@ fn run(ed: &mut Editor) -> io::Result<()> {
 fn apply_style(out: &mut impl Write, s: Style) -> io::Result<()> {
     queue!(out, SetAttribute(Attribute::Reset), ResetColor)?;
     // Cells with no colour of their own get the scheme's Normal colours.
-    queue!(out, SetForegroundColor(Color::AnsiValue(s.fg.unwrap_or(render::NORMAL_FG))))?;
-    queue!(out, SetBackgroundColor(Color::AnsiValue(s.bg.unwrap_or(render::NORMAL_BG))))?;
+    let exact = |c: Option<(u8, u8, u8)>| c.map(|(r, g, b)| Color::Rgb { r, g, b });
+    let fg = exact(s.rgb.0).unwrap_or(Color::AnsiValue(s.fg.unwrap_or(render::NORMAL_FG)));
+    let bg = exact(s.rgb.1).unwrap_or(Color::AnsiValue(s.bg.unwrap_or(render::NORMAL_BG)));
+    queue!(out, SetForegroundColor(fg), SetBackgroundColor(bg))?;
     if s.bold {
         queue!(out, SetAttribute(Attribute::Bold))?;
+    }
+    if s.underline {
+        queue!(out, SetAttribute(Attribute::Underlined))?;
     }
     Ok(())
 }

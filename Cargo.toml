@@ -5,6 +5,7 @@ edition = "2024"
 description = "A vim-like terminal editor built around the shell"
 
 [dependencies]
+alacritty_terminal = { version = "0.26", default-features = false }
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 crossterm = "0.29.0"
 ignore = "0.4.35"

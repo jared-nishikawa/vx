@@ -625,46 +625,33 @@ fn command_history() {
 
 #[test]
 fn history_is_filtered_by_what_was_typed() {
-    let (mut e, rx) = shell_ed("a\nb\nc");
+    let mut e = ed("a\nb\nc");
     let typed = |e: &Editor| e.cmd.as_ref().unwrap().text.clone();
-    e.feed(":!echo one<CR>");
-    finish(&mut e, &rx);
-    e.feed("<Esc>:2<CR>:!echo two<CR>");
-    finish(&mut e, &rx);
-    e.feed("<Esc>:3<CR>:noh<CR>");
+    e.feed(":s/a/x/<CR>:2<CR>:s/b/y/<CR>:3<CR>:noh<CR>");
 
-    // Up after `:!` only offers shell commands.
-    e.feed(":!<Up>");
-    assert_eq!(typed(&e), "!echo two");
+    // Up only offers commands that start with what was typed.
+    e.feed(":s<Up>");
+    assert_eq!(typed(&e), "s/b/y/");
     e.feed("<Up>");
-    assert_eq!(typed(&e), "!echo one");
+    assert_eq!(typed(&e), "s/a/x/");
     e.feed("<Up>");
-    assert_eq!(typed(&e), "!echo one");
+    assert_eq!(typed(&e), "s/a/x/");
     e.feed("<Down><Down>");
-    assert_eq!(typed(&e), "!");
+    assert_eq!(typed(&e), "s");
     // Editing starts a new filter.
-    e.feed("<Up><BS><BS><BS><Up>");
-    assert_eq!(typed(&e), "!echo two");
+    e.feed("<Up><BS><BS><BS><BS><Up>");
+    assert_eq!(typed(&e), "s/b/y/");
     e.feed("<Esc>");
 
     // With nothing typed everything is offered, newest first.
     e.feed(":<Up>");
     assert_eq!(typed(&e), "noh");
     e.feed("<Up><Up>");
-    assert_eq!(typed(&e), "!echo two");
+    assert_eq!(typed(&e), "s/b/y/");
     e.feed("<Esc>");
     // Ctrl-p ignores what was typed.
-    e.feed(":!<C-p>");
+    e.feed(":s<C-p>");
     assert_eq!(typed(&e), "noh");
-    e.feed("<Esc>");
-
-    // The `!` prompt and `:!` share their history.
-    e.feed("!echo three<CR>");
-    finish(&mut e, &rx);
-    e.feed("<Esc>:!<Up>");
-    assert_eq!(typed(&e), "!echo three");
-    e.feed("<Esc>!<Up><Up>");
-    assert_eq!(typed(&e), "echo two");
     e.feed("<Esc>");
 }
 
@@ -856,6 +843,92 @@ fn open_files_are_restored_for_a_bare_start() {
     assert!(e.quit);
     let e = start(Some(&session));
     assert!(e.bufs.len() == 1 && e.bufs[0].path.is_none() && e.tree.is_none());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Rewrite a file the way another program would, making sure its
+/// timestamp moves even on a coarse clock.
+fn rewrite(path: &std::path::Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    let later = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
+    std::fs::File::options().write(true).open(path).unwrap().set_modified(later).unwrap();
+}
+
+#[test]
+fn files_changed_on_disk_are_noticed_on_focus() {
+    let dir = temp_dir("changed");
+    let (a, b) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
+    std::fs::write(&b, "bee\n").unwrap();
+    let mut e = Editor::new();
+    e.handle(Event::Resize(100, 24));
+    e.open(&b);
+    e.open(&a);
+    let msg = |e: &Editor| e.msg.clone().map(|m| m.0).unwrap_or_default();
+
+    // Nothing changed, or only the timestamp: no question.
+    e.handle(Event::Focus);
+    assert!(e.changed.is_empty());
+    rewrite(&a, "one\ntwo\nthree\n");
+    e.feed("j");
+    e.handle(Event::Focus);
+    assert!(e.changed.is_empty() && e.msg.is_none());
+
+    // Changed under an untouched buffer: asked, and `l` loads it.
+    rewrite(&a, "one\nTWO\nthree\nfour\n");
+    e.handle(Event::Focus);
+    assert_eq!(msg(&e), "\"a.txt\" changed on disk: (l)oad it or (k)eep this?");
+    assert_eq!(text(&e), "one\ntwo\nthree");
+    // Other keys do not get through, and the question stays.
+    e.feed("ddx");
+    assert_eq!(text(&e), "one\ntwo\nthree");
+    assert!(msg(&e).contains("changed on disk"));
+    e.feed("l");
+    assert_eq!(text(&e), "one\nTWO\nthree\nfour");
+    assert!(!e.buf().modified() && e.changed.is_empty());
+    assert_eq!(cur(&e), (1, 0));
+    assert!(msg(&e).contains("loaded from disk"));
+    // The load is one undo step, and asking does not repeat.
+    e.feed("u");
+    assert_eq!(text(&e), "one\ntwo\nthree");
+    e.feed("<C-r>");
+    e.handle(Event::Focus);
+    assert!(e.changed.is_empty());
+
+    // Changed under unsaved edits: the question says so; `k` keeps them.
+    e.feed("ggxxx");
+    rewrite(&a, "theirs\n");
+    e.handle(Event::Focus);
+    assert_eq!(msg(&e), "\"a.txt\" changed on disk and has unsaved edits: (l)oad it or (k)eep this?");
+    e.feed("k");
+    assert_eq!(text(&e), "\nTWO\nthree\nfour");
+    assert!(e.buf().modified() && e.changed.is_empty());
+    // Having answered, the same change is not asked about again.
+    e.handle(Event::Focus);
+    assert!(e.changed.is_empty());
+    e.feed(":w<CR>");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "\nTWO\nthree\nfour\n");
+    e.handle(Event::Focus);
+    assert!(e.changed.is_empty());
+
+    // The question waits for normal mode, and covers hidden buffers.
+    rewrite(&b, "bumble\n");
+    e.feed("ihello");
+    e.handle(Event::Focus);
+    e.feed(" l");
+    assert_eq!(e.mode, Mode::Insert);
+    e.feed("<Esc>");
+    assert!(msg(&e).starts_with("\"b.txt\" changed on disk:"));
+    e.feed("l:b b.txt<CR>");
+    assert_eq!(text(&e), "bumble");
+
+    // A deleted file is reported; the buffer stays.
+    std::fs::remove_file(&b).unwrap();
+    e.handle(Event::Focus);
+    assert!(msg(&e).contains("no longer exists"));
+    assert_eq!(text(&e), "bumble");
+    e.handle(Event::Focus);
+    assert!(e.changed.is_empty());
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -1489,13 +1562,14 @@ fn leader_keys_open_the_pickers() {
     assert_eq!(e.picker.as_ref().map(|p| p.kind), Some(PickKind::Files));
 }
 
-// ----- shell commands and the jump list ----------------------------------
+// ----- background events and the jump list -------------------------------
 
 use crate::editor::Event;
-use crate::job::{JobState, find_places};
+use crate::panel::Place;
 use std::sync::mpsc::{Receiver, channel};
 
-/// An editor that can run commands, and the channel their events come on.
+/// An editor that background work can report to, and the channel its
+/// events come on.
 fn shell_ed(text: &str) -> (Editor, Receiver<Event>) {
     let mut e = ed(text);
     let (tx, rx) = channel();
@@ -1503,252 +1577,22 @@ fn shell_ed(text: &str) -> (Editor, Receiver<Event>) {
     (e, rx)
 }
 
-/// Deliver job events until the running command finishes.
-fn finish(e: &mut Editor, rx: &Receiver<Event>) {
-    while e.job.as_ref().is_some_and(|j| j.running()) {
-        let ev = rx.recv_timeout(std::time::Duration::from_secs(20)).expect("command did not finish");
-        e.handle(ev);
-    }
-}
-
-fn output(e: &Editor) -> Vec<String> {
-    e.job.as_ref().unwrap().lines.clone()
-}
-
 #[test]
-fn shell_command_runs_and_shows_output() {
-    let (mut e, rx) = shell_ed("text");
-    e.feed("!echo hello; echo oops >&2; exit 3<CR>");
-    assert_eq!(e.mode, Mode::Normal);
-    assert!(e.overlay);
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["hello", "oops"]);
-    assert_eq!(e.job.as_ref().unwrap().state, JobState::Done(Some(3)));
-
-    // The panel sits just above the status line.
-    let f = render::render(&e);
-    assert!(f.line(20).starts_with(" ! echo hello; echo oops >&2; exit 3  exit 3"));
-    assert_eq!(f.line(21), " hello");
-    assert_eq!(f.line(22), " oops");
-    assert_eq!(f.cursor, None);
-
-    // Any key closes it without touching the buffer.
-    e.feed("x");
-    assert!(!e.overlay);
+fn shell_commands_have_moved_to_the_terminal() {
+    let (mut e, _rx) = shell_ed("text");
+    // `:!` says where to go instead of running anything.
+    e.feed(":!echo hi<CR>");
+    assert!(e.msg.as_ref().is_some_and(|m| m.1 && m.0.contains("<leader>o")));
+    assert!(e.terminal.is_none());
+    // `!` on its own is not a command any more.
+    e.feed("!");
+    assert_eq!((e.mode, e.pending.len()), (Mode::Normal, 0));
     assert_eq!(text(&e), "text");
-    assert!(render::render(&e).line(23).contains("✗ echo hello; echo oops >&2; exit… exit 3"));
-
-    // <leader>o brings it back with a prompt for the next command
-    // under it.
+    // <leader>o is the terminal.
     e.feed("<Space>o");
-    assert!(e.overlay);
-    assert_eq!(e.mode, Mode::Command);
-    assert_eq!(e.cmd.as_ref().unwrap().kind, '!');
-    let f = render::render(&e);
-    assert_eq!(f.line(22), " oops");
-    assert_eq!(f.line(23), "!");
-    assert_eq!(f.cursor, Some((1, 23)));
-    // What is typed goes to the prompt, not to the panel's scroll keys.
-    e.feed("echo jk<CR>");
-    // The prompt is back at once, and stays through command after
-    // command, empty Enters and Backspace.
-    assert_eq!((e.mode, e.cmd.as_ref().unwrap().text.as_str()), (Mode::Command, ""));
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["jk"]);
-    e.feed("<CR><BS>echo two<CR>");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["two"]);
-    assert!(e.overlay && e.mode == Mode::Command);
-    assert_eq!(render::render(&e).line(23), "!");
-    // History still works there.
-    e.feed("<Up><Up>");
-    assert_eq!(e.cmd.as_ref().unwrap().text, "echo jk");
-    // Page keys scroll the output while typing.
-    e.feed("<C-u>seq 1 100<CR>");
-    finish(&mut e, &rx);
-    e.feed("ec<PageUp>");
-    assert!(e.job.as_ref().unwrap().scroll > 0);
-    assert_eq!(e.cmd.as_ref().unwrap().text, "ec");
-
-    // A second command while one runs is refused, visibly; Ctrl-c stops
-    // the running one and leaves the pane up.
-    e.feed("<C-u>sleep 30<CR>echo no<CR>");
-    assert!(render::render(&e).line(23).contains("still running"));
-    e.feed("<C-c>");
-    finish(&mut e, &rx);
-    assert!(e.overlay && e.mode == Mode::Command);
-    // Only Esc closes the pane, prompt and output together.
-    e.feed("<Esc>");
-    assert!(!e.overlay && e.mode == Mode::Normal && !e.shell_pane);
-    assert_eq!(text(&e), "text");
-
-    // A command from `!` or `:!` is not the pane: the prompt goes away.
-    e.feed("!echo three<CR>");
-    finish(&mut e, &rx);
-    assert!(e.overlay && e.mode == Mode::Normal);
-    e.feed(":");
-    assert!(!e.overlay);
-    assert_eq!(e.mode, Mode::Command);
-}
-
-#[test]
-fn shell_output_is_cleaned_up() {
-    let (mut e, rx) = shell_ed("");
-    e.feed("!printf '\\033[1;31mred\\033[0m\\nab\\rcd\\n10\\%\\%\\rdone\\n\\ttab\\n'<CR>");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["red", "cd", "done", "\ttab"]);
-    let f = render::render(&e);
-    assert_eq!(f.line(22), "         tab");
-}
-
-#[test]
-fn shell_command_runs_in_the_background() {
-    let (mut e, rx) = shell_ed("");
-    e.feed("!sleep 0.3; echo finished<CR>");
-    assert!(e.job.as_ref().unwrap().running());
-    // Close the panel and keep editing while it runs.
-    e.feed("<Esc>ihello<Esc>");
-    assert_eq!(text(&e), "hello");
-    assert!(render::render(&e).line(23).contains("⟳ sleep 0.3; echo finished"));
-    // A second command has to wait.
-    e.feed("!echo no<CR>");
-    assert!(e.msg.as_ref().is_some_and(|m| m.1));
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["finished"]);
-    // Finishing does not pop the panel back up.
-    assert!(!e.overlay);
-    e.feed("<Esc>");
-    assert!(render::render(&e).line(23).contains("✓ sleep 0.3; echo finished"));
-}
-
-#[test]
-fn shell_rerun_and_stop() {
-    let (mut e, rx) = shell_ed("");
-    e.feed("<Space>r");
-    assert!(e.job.is_none());
-    // With nothing run yet, <leader>o (and a bare `:!`) is just a prompt.
-    for keys in ["<Space>o", ":!<CR>"] {
-        e.feed(keys);
-        assert!(!e.overlay && e.msg.is_none());
-        assert_eq!((e.mode, e.cmd.as_ref().unwrap().kind), (Mode::Command, '!'));
-        e.feed("<CR>");
-        assert_eq!(e.mode, Mode::Command);
-        e.feed("<Esc>");
-        assert_eq!(e.mode, Mode::Normal);
-    }
-    e.feed("<Space>oecho zero<CR>");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["zero"]);
-    e.feed("<Esc>:!echo zero<CR>");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["zero"]);
-    e.feed("<Esc>!echo one<CR>");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["one"]);
-    let first = e.job.as_ref().unwrap().id;
-    e.feed("<Esc><Space>r");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["one"]);
-    assert!(e.job.as_ref().unwrap().id > first);
-    // `<leader>r` writes changed files first.
-    let file = temp_dir("rerun").join("a.txt");
-    std::fs::write(&file, "old\n").unwrap();
-    e.feed(&format!("<Esc>:e {}<CR>Rnew<Esc>", file.display()));
-    assert!(e.buf().modified());
-    e.feed("<Space>r");
-    assert!(!e.buf().modified());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "new\n");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["one"]);
-    // `!!` reruns too; an empty prompt only brings the output back.
-    e.feed("<Esc>:!!<CR>");
-    finish(&mut e, &rx);
-    let second = e.job.as_ref().unwrap().id;
-    assert!(second > first);
-    e.feed("<Esc>");
-    assert!(!e.overlay);
-    e.feed(":!<CR>");
-    assert!(e.overlay);
-    assert_eq!(e.job.as_ref().unwrap().id, second);
-    assert_eq!(output(&e), ["one"]);
-    e.feed("<Esc>!<Up>");
-    assert_eq!(e.cmd.as_ref().unwrap().text, "echo one");
-    e.feed("<Esc>");
-
-    // Ctrl-c in the panel stops a running command.
-    e.feed("!sleep 30<CR>");
-    e.feed("<C-c>");
-    assert!(e.overlay);
-    finish(&mut e, &rx);
-    assert_eq!(e.job.as_ref().unwrap().state, JobState::Done(None));
-}
-
-#[test]
-fn percent_is_the_current_file() {
-    let dir = temp_dir("percent");
-    std::fs::write(dir.join("f.txt"), "one\ntwo\n").unwrap();
-    let (mut e, rx) = shell_ed("");
-    e.feed("!wc -l %<CR>");
-    assert!(e.job.is_none());
-    e.open(&dir.join("f.txt"));
-    e.feed("!wc -l < %; echo 100\\%<CR>");
-    finish(&mut e, &rx);
-    assert_eq!(output(&e), ["2", "100%"]);
-    std::fs::remove_dir_all(&dir).unwrap();
-}
-
-#[test]
-fn overlay_scrolls_long_output() {
-    let (mut e, rx) = shell_ed("");
-    e.feed("!seq 1 100<CR>");
-    finish(&mut e, &rx);
-    // 24 rows: the panel takes at most 15 for output.
-    let f = render::render(&e);
-    assert_eq!(f.line(22), " 100");
-    assert_eq!(f.line(8), " 86");
-    assert!(f.line(7).starts_with(" ! seq 1 100  done"));
-    e.feed("kk");
-    assert_eq!(render::render(&e).line(22), " 98");
-    e.feed("g");
-    let f = render::render(&e);
-    assert_eq!(f.line(22), " 1");
-    e.feed("G<C-u>");
-    assert_eq!(render::render(&e).line(22), " 93");
-    assert!(e.overlay);
-}
-
-#[test]
-fn places_are_found_in_output() {
-    let dir = temp_dir("places");
-    std::fs::create_dir_all(dir.join("src")).unwrap();
-    std::fs::write(dir.join("src/a.rs"), "").unwrap();
-    std::fs::write(dir.join("b.py"), "").unwrap();
-    std::fs::write(dir.join("c.ts"), "").unwrap();
-    let lines: Vec<String> = [
-        "error[E0308]: mismatched types",
-        "  --> src/a.rs:12:5",
-        "./src/a.rs:3: warning: unused",
-        "  File \"b.py\", line 7, in main",
-        "c.ts(4,9): error TS2304: Cannot find name",
-        "thread 'main' panicked at src/a.rs:9:1:",
-        "    at run (src/a.rs:2:8)",
-        "started at 12:30:05",
-        "see https://example.com:443/x",
-        "missing.rs:1:1: not a file here",
-        "src/a.rs: no line number",
-    ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
-    let got: Vec<(String, usize, usize)> = find_places(&lines, &dir)
-        .iter()
-        .map(|p| (p.path.strip_prefix(&dir).unwrap().display().to_string(), p.line, p.col))
-        .collect();
-    let want = [("src/a.rs", 11, 4), ("src/a.rs", 2, 0), ("b.py", 6, 0), ("c.ts", 3, 8), ("src/a.rs", 8, 0), ("src/a.rs", 1, 7)];
-    assert_eq!(got, want.map(|(p, l, c)| (p.to_string(), l, c)));
-    // rustc's message is the line above its arrow.
-    assert_eq!(find_places(&lines, &dir)[0].text, "error[E0308]: mismatched types");
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(e.term_open && e.terminal.is_some());
+    e.feed("<C-\\>");
+    assert!(!e.term_open && e.terminal.is_some());
 }
 
 #[test]
@@ -1758,17 +1602,15 @@ fn jump_list_walks_through_places() {
     let b = dir.join("b.txt");
     std::fs::write(&a, "one\ntwo\nthree\n").unwrap();
     std::fs::write(&b, "uno\ndos\n").unwrap();
-    std::fs::write(dir.join("out"), format!("{}:2:2: first\nnoise\n{}:2:1: second\n{}:99:1: third\n", a.display(), b.display(), a.display())).unwrap();
 
-    let (mut e, rx) = shell_ed("scratch");
+    let mut e = ed("scratch");
     e.feed("<Space>j");
     assert!(e.msg.as_ref().is_some_and(|m| m.1));
-    e.feed(&format!("!cat {}<CR>", dir.join("out").display()));
-    finish(&mut e, &rx);
-    assert_eq!(e.places.len(), 3);
-    assert!(render::render(&e).line(23).contains("3 places"));
+    let place = |path: &std::path::Path, line, col, text: &str| Place { path: path.to_path_buf(), line, col, text: text.into() };
+    e.places = vec![place(&a, 1, 1, "first"), place(&b, 1, 0, "second"), place(&a, 98, 0, "third")];
+    e.place_at = None;
 
-    e.feed("<Esc><Space>j");
+    e.feed("<Space>j");
     assert_eq!(e.buf().path, Some(a.clone()));
     assert_eq!(cur(&e), (1, 1));
     assert!(e.msg.as_ref().unwrap().0.starts_with("[1/3] "));
@@ -1962,10 +1804,12 @@ fn gutter_compares_with_the_git_index() {
     // Saving does not change the index, so the mark stays.
     e.feed(":w<CR>");
     assert_eq!(e.buf().sign(1), Some('~'));
-    // Staging does; the marks follow once the command ends.
-    e.feed(&format!("!git -C {} add f.txt<CR>", dir.display()));
-    finish(&mut e, &rx);
-    e.feed("<Esc>");
+    // Staging does; the marks follow when the terminal is put away.
+    e.open_terminal(Some(("/bin/sh".into(), vec![])));
+    term_type(&mut e, &format!("git -C {} add f.txt; echo staged-$((1+1))\n", dir.display()));
+    term_until(&mut e, &rx, |t| has(t, "staged-2"));
+    assert_eq!(e.buf().sign(1), Some('~'));
+    e.feed("<C-\\>");
     assert_eq!(e.buf().sign(1), None);
 
     e.open(&dir.join("untracked.txt"));
@@ -2565,4 +2409,156 @@ fn server_edits_that_replace_the_whole_file() {
     ]}}));
     assert_eq!(e.buf().rope.to_string(), "<x>\n");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ----- terminal pane -----------------------------------------------------
+
+/// A terminal pane running plain `sh` with a known prompt.
+fn term_ed() -> (Editor, Receiver<Event>) {
+    let (mut e, rx) = shell_ed("text");
+    e.open_terminal(Some(("/bin/sh".into(), vec![])));
+    assert!(e.term_open && e.terminal.is_some(), "{:?}", e.msg);
+    (e, rx)
+}
+
+/// Deliver events until the terminal's screen satisfies `done`.
+fn term_until(e: &mut Editor, rx: &Receiver<Event>, done: impl Fn(&[String]) -> bool) -> Vec<String> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if let Some(t) = &e.terminal {
+            let text = t.text();
+            if done(&text) {
+                return text;
+            }
+        }
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let ev = rx.recv_timeout(left).unwrap_or_else(|_| panic!("terminal never got there: {:?}", e.terminal.as_ref().map(|t| t.text())));
+        e.handle(ev);
+    }
+}
+
+fn has(text: &[String], what: &str) -> bool {
+    text.iter().any(|l| l.contains(what))
+}
+
+/// Type a line into the pane: the text as a paste, which may hold any
+/// characters, then Enter as a key (a shell does not run a pasted
+/// newline).
+fn term_type(e: &mut Editor, text: &str) {
+    e.handle(Event::Paste(text.trim_end_matches('\n').to_string()));
+    if text.ends_with('\n') {
+        e.feed("<CR>");
+    }
+}
+
+#[test]
+fn terminal_runs_a_shell_that_keeps_its_state() {
+    let (mut e, rx) = term_ed();
+    // 12 rows of an 80x24 screen go to the pane, under a title row.
+    assert_eq!(e.term_size(), (80, 11));
+    term_type(&mut e, "cd /tmp && X=4$((1+1))\n");
+    term_type(&mut e, "echo \"got-$X in $PWD\"\n");
+    term_until(&mut e, &rx, |t| has(t, "got-42 in /tmp"));
+    // Keys go to the shell, not the editor.
+    e.feed("echo dd-ok<CR>");
+    term_until(&mut e, &rx, |t| t.iter().any(|l| l == "dd-ok"));
+    assert_eq!(text(&e), "text");
+
+    let f = render::render(&e);
+    assert!(f.line(11).starts_with(" terminal"));
+    assert!(f.line(11).ends_with("Ctrl-\\ hides"));
+    assert!((12..23).any(|y| f.line(y) == "dd-ok"));
+    assert!(f.line(23).starts_with(" TERMINAL "));
+    assert!(f.cursor.is_some_and(|(_, y)| (12..23).contains(&y)));
+
+    // Ctrl-\ hides the pane and hands the keys back; the shell lives on.
+    e.feed("<C-\\>");
+    assert!(!e.term_open && e.terminal.is_some());
+    assert!(render::render(&e).line(23).starts_with(" NORMAL "));
+    e.feed("x");
+    assert_eq!(text(&e), "ext");
+    e.feed(":term<CR>");
+    assert!(e.term_open);
+    term_type(&mut e, "echo \"still-$X\"\n");
+    term_until(&mut e, &rx, |t| has(t, "still-42"));
+
+    // When the shell exits the pane goes away; the next one is new.
+    let first = e.terminal.as_ref().unwrap().id;
+    term_type(&mut e, "exit\n");
+    while e.terminal.is_some() {
+        e.handle(rx.recv_timeout(std::time::Duration::from_secs(20)).expect("the shell did not exit"));
+    }
+    assert!(!e.term_open);
+    assert_eq!(e.msg.as_ref().unwrap().0, "The shell exited");
+    e.open_terminal(Some(("/bin/sh".into(), vec![])));
+    assert!(e.terminal.as_ref().unwrap().id > first);
+    term_type(&mut e, "echo \"new-[$X]\"\n");
+    term_until(&mut e, &rx, |t| has(t, "new-[]"));
+}
+
+#[test]
+fn terminal_draws_colours_and_follows_the_screen_size() {
+    let (mut e, rx) = term_ed();
+    term_type(&mut e, "printf '\\033[31mred\\033[0m \\033[1;48;5;22mbg\\033[0m \\033[38;2;1;2;3mrgb\\033[0m \\033[7mrev\\033[0m\\n'; stty size\n");
+    let seen = term_until(&mut e, &rx, |t| has(t, "11 80"));
+    let y = 12 + seen.iter().position(|l| l == "red bg rgb rev").unwrap();
+    let f = render::render(&e);
+    let row = f.row(y);
+    assert_eq!((row[0].ch, row[0].style.fg), ('r', Some(1)));
+    assert_eq!((row[4].style.bg, row[4].style.bold), (Some(22), true));
+    assert_eq!(row[7].style.rgb.0, Some((1, 2, 3)));
+    assert_eq!((row[11].style.fg, row[11].style.bg), (Some(render::NORMAL_BG), Some(250)));
+    assert_eq!((row[3].style.fg, row[3].style.bg), (None, None));
+
+    // The shell is told when the screen changes size.
+    e.handle(Event::Resize(60, 40));
+    assert_eq!(e.term_size(), (60, 19));
+    term_type(&mut e, "stty size\n");
+    term_until(&mut e, &rx, |t| has(t, "19 60"));
+}
+
+#[test]
+fn terminal_scrollback_and_full_screen_programs() {
+    let (mut e, rx) = term_ed();
+    term_type(&mut e, "seq 1 200; echo end-of-seq\n");
+    term_until(&mut e, &rx, |t| t.iter().any(|l| l == "end-of-seq"));
+    // PgUp looks back through what scrolled away; typing returns.
+    e.feed("<PageUp><PageUp>");
+    let back = e.terminal.as_ref().unwrap().text();
+    assert!(back.iter().any(|l| l == "175") && !back.iter().any(|l| l == "end-of-seq"));
+    assert!(render::render(&e).line(11).contains("lines back"));
+    assert_eq!(render::render(&e).cursor, None);
+    e.feed("<PageDown><PageDown>");
+    assert!(e.terminal.as_ref().unwrap().text().iter().any(|l| l == "end-of-seq"));
+    e.feed("<PageUp>");
+    term_type(&mut e, "echo back-at-the-bottom\n");
+    term_until(&mut e, &rx, |t| has(t, "back-at-the-bottom") && t.iter().any(|l| l == "back-at-the-bottom"));
+
+    // A program on the alternate screen gets the whole pane and its own
+    // keys, and the shell's screen comes back when it ends.
+    term_type(&mut e, "printf '\\033[?1049h\\033[2J\\033[HALT-SCREEN'; read -r line; printf '\\033[?1049l'; echo \"read:$line\"\n");
+    let alt = term_until(&mut e, &rx, |t| has(t, "ALT-SCREEN") && !has(t, "back-at-the-bottom"));
+    assert_eq!(alt[0], "ALT-SCREEN");
+    e.feed("<PageUp>typed<CR>");
+    let after = term_until(&mut e, &rx, |t| t.iter().any(|l| l.starts_with("read:") && l.ends_with("typed")));
+    assert!(has(&after, "back-at-the-bottom") && after[0] != "ALT-SCREEN");
+}
+
+#[test]
+fn terminal_key_encoding() {
+    use crate::key::Key;
+    use crate::term::encode;
+    assert_eq!(encode(Key::Char('é'), false), "é".as_bytes());
+    assert_eq!(encode(Key::Ctrl('c'), false), [3]);
+    assert_eq!(encode(Key::Ctrl(' '), false), [0]);
+    assert_eq!(encode(Key::Esc, false), [0x1b]);
+    assert_eq!(encode(Key::Enter, false), b"\r");
+    assert_eq!(encode(Key::Backspace, false), [0x7f]);
+    assert_eq!(encode(Key::Up, false), b"\x1b[A");
+    assert_eq!(encode(Key::Up, true), b"\x1bOA");
+    assert_eq!(encode(Key::End, true), b"\x1bOF");
+    assert_eq!(encode(Key::Delete, false), b"\x1b[3~");
+    assert_eq!(encode(Key::F(1), false), b"\x1bOP");
+    assert_eq!(encode(Key::F(5), false), b"\x1b[15~");
+    assert_eq!(encode(Key::F(12), false), b"\x1b[24~");
 }

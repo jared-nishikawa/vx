@@ -5,7 +5,7 @@
 use crate::buffer::{Buffer, Pos};
 use crate::editor::{Editor, Event, Mode};
 use crate::insert::Ins;
-use crate::job::{Panel, Place};
+use crate::panel::{Panel, Place};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};

@@ -6,7 +6,7 @@ use crate::key::Key;
 use crate::layout::{Dir, Rect};
 use crate::buffer::Pos;
 use crate::editor::Event;
-use crate::job::Place;
+use crate::panel::Place;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

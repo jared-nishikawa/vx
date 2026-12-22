@@ -124,10 +124,7 @@ pub enum Kind {
     /// Next or previous git hunk.
     Hunk(bool),
     HunkPreview,
-    /// `!`: prompt for a shell command.
-    Shell,
-    ShowOutput,
-    Rerun,
+    Terminal,
     /// Next or previous place in the jump list.
     Jump(bool),
     Pick(crate::picker::PickKind),
@@ -448,7 +445,6 @@ fn normal_kind(keys: &[Key]) -> Step<Kind> {
             'v' => Kind::Visual(VKind::Char),
             'V' => Kind::Visual(VKind::Line),
             ':' => Kind::CmdLine,
-            '!' => Kind::Shell,
             ']' | '[' => match second {
                 None => return Step::More,
                 Some(Key::Char('c')) => Kind::Hunk(c == ']'),
@@ -485,8 +481,7 @@ fn normal_kind(keys: &[Key]) -> Step<Kind> {
                 Some(Key::Char('*')) => Kind::GrepWord,
                 Some(Key::Char('h')) => Kind::HunkPreview,
                 Some(Key::Char('d')) => Kind::DiagList,
-                Some(Key::Char('o')) => Kind::ShowOutput,
-                Some(Key::Char('r')) => Kind::Rerun,
+                Some(Key::Char('o')) => Kind::Terminal,
                 Some(Key::Char('j')) => Kind::Jump(true),
                 Some(Key::Char('k')) => Kind::Jump(false),
                 Some(Key::Char('f')) => Kind::Pick(crate::picker::PickKind::Files),

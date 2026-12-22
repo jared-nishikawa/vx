@@ -9,7 +9,7 @@ use crate::layout::{Node, Rect};
 use crate::parse::{self, Cmd, Parsed, VKind};
 use crate::render;
 use crate::search::Search;
-use crate::job::{Job, JobMsg, Panel, Place};
+use crate::panel::{Panel, Place};
 use crate::lsp::{Complete, LspMsg, Server};
 use crate::picker::{GrepMsg, Picker};
 use std::sync::mpsc::Sender;
@@ -23,9 +23,12 @@ pub enum Event {
     Key(Key),
     Paste(String),
     Resize(u16, u16),
-    Job(JobMsg),
+    /// The terminal window got the keyboard back.
+    Focus,
     Grep(GrepMsg),
     Lsp(LspMsg),
+    /// From the terminal pane's emulator, with the terminal's id.
+    Term(u64, alacritty_terminal::event::Event),
 }
 
 /// Things the editor asks the terminal front end to do.
@@ -110,19 +113,16 @@ pub struct Editor {
     pub picker: Option<Picker>,
     /// Where background work sends its events; set by the front end.
     pub events: Option<Sender<Event>>,
-    /// The last shell command, running or finished.
-    pub job: Option<Job>,
+    /// Numbers background searches, so a stale one's results are dropped.
     pub job_seq: u64,
-    pub job_dir: PathBuf,
-    /// Whether the command output overlay is showing.
-    pub overlay: bool,
     /// A text panel (such as a diff preview) shown over everything else.
     pub panel: Option<Panel>,
-    pub last_shell: Option<String>,
-    /// The shell pane (`<leader>o`) is up: its prompt comes back after
-    /// every command until Esc.
-    pub shell_pane: bool,
-    /// The jump list: places the last command's output pointed at.
+    /// The terminal pane's shell, which keeps running while hidden.
+    pub terminal: Option<crate::term::Terminal>,
+    /// The pane is showing and has the keyboard.
+    pub term_open: bool,
+    pub term_seq: u64,
+    /// The jump list: places the last grep or reference search found.
     pub places: Vec<Place>,
     pub place_at: Option<usize>,
     /// Language servers, running or stopped.
@@ -141,6 +141,8 @@ pub struct Editor {
     pub search: Search,
     /// A `:s///c` waiting for answers.
     pub confirm: Option<crate::cmdline::Confirm>,
+    /// Files another program changed, waiting for a load-or-keep answer.
+    pub changed: Vec<PathBuf>,
     pub last_find: Option<(char, bool, bool)>,
     pub cmd: Option<CmdLine>,
     pub history: HashMap<char, Vec<String>>,
@@ -184,13 +186,11 @@ impl Editor {
             tree_width: crate::window::TREE_WIDTH,
             picker: None,
             events: None,
-            job: None,
             job_seq: 0,
-            job_dir: PathBuf::new(),
-            overlay: false,
             panel: None,
-            last_shell: None,
-            shell_pane: false,
+            terminal: None,
+            term_open: false,
+            term_seq: 0,
             places: Vec::new(),
             place_at: None,
             lsp: Vec::new(),
@@ -206,6 +206,7 @@ impl Editor {
             cmd: None,
             history: HashMap::new(),
             confirm: None,
+            changed: Vec::new(),
             msg: None,
             wild: None,
             ins: InsertSession::default(),
@@ -344,6 +345,7 @@ impl Editor {
     pub fn resize(&mut self, w: u16, h: u16) {
         self.size = (w, h);
         self.relayout();
+        self.term_resize();
     }
 
     // ----- buffers -------------------------------------------------------
@@ -429,6 +431,87 @@ impl Editor {
             if w.buf > b {
                 w.buf -= 1;
             }
+        }
+    }
+
+    // ----- files changed by other programs -------------------------------
+
+    /// Look at every open file on disk again. One whose text changed is
+    /// queued for a load-or-keep answer; nothing is reloaded unasked.
+    pub fn check_files(&mut self) {
+        for i in 0..self.bufs.len() {
+            let b = &mut self.bufs[i];
+            let Some(path) = b.path.clone() else { continue };
+            let now = crate::buffer::stamp(&path);
+            if now == b.disk {
+                continue;
+            }
+            b.disk = now;
+            if now.is_none() {
+                let name = b.name();
+                self.error(format!("\"{name}\" no longer exists on disk; :w writes it back"));
+                continue;
+            }
+            // A new timestamp over the same text is not a change.
+            let Ok(bytes) = std::fs::read(&path) else { continue };
+            let mut text = String::from_utf8_lossy(&bytes).into_owned();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            if b.rope == text.as_str() {
+                b.saved = b.version;
+                self.changed.retain(|p| *p != path);
+            } else if !self.changed.contains(&path) {
+                self.changed.push(path);
+            }
+        }
+    }
+
+    /// Whether keys currently answer the changed-file question. It waits
+    /// while something is being typed or the terminal pane has the keys.
+    fn asking_about_changes(&self) -> bool {
+        !self.changed.is_empty() && self.mode == Mode::Normal && self.pending.is_empty() && !self.term_open && self.picker.is_none()
+    }
+
+    /// Put the question for the first waiting file in the status line.
+    fn ask_about_changes(&mut self) {
+        self.changed.retain(|p| self.bufs.iter().any(|b| b.path.as_ref() == Some(p)));
+        if !self.asking_about_changes() {
+            return;
+        }
+        let Some(b) = self.bufs.iter().find(|b| b.path.as_ref() == Some(&self.changed[0])) else { return };
+        let name = Path::new(&b.name()).file_name().map_or(b.name(), |n| n.to_string_lossy().into_owned());
+        let edits = if b.modified() { " and has unsaved edits" } else { "" };
+        self.msg = Some((format!("\"{name}\" changed on disk{edits}: (l)oad it or (k)eep this?"), true));
+    }
+
+    fn changed_key(&mut self, k: Key) {
+        let load = match k {
+            Key::Char('l') => true,
+            Key::Char('k') | Key::Esc | Key::Ctrl('c') => false,
+            // Anything else leaves the question standing.
+            _ => return,
+        };
+        let path = self.changed.remove(0);
+        let Some(i) = self.bufs.iter().position(|b| b.path.as_ref() == Some(&path)) else { return };
+        let name = self.bufs[i].name();
+        if !load {
+            return self.info(format!("Kept the version in the editor of \"{name}\""));
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let shown = self.win().buf == i;
+                let cursor = if shown { self.cur() } else { self.bufs[i].saved_cursor };
+                let b = &mut self.bufs[i];
+                b.begin_undo(cursor);
+                b.set_text(&String::from_utf8_lossy(&bytes));
+                b.saved = b.version;
+                b.disk = crate::buffer::stamp(&path);
+                b.refresh_base();
+                let lines = b.lines();
+                self.info(format!("\"{name}\" {lines}L loaded from disk (u undoes it)"));
+            }
+            Err(e) => self.error(format!("Cannot read {name}: {e}")),
         }
     }
 
@@ -575,11 +658,13 @@ impl Editor {
     pub fn handle(&mut self, ev: Event) {
         match ev {
             Event::Resize(w, h) => self.resize(w, h),
+            Event::Focus => self.check_files(),
             Event::Key(k) => self.key(k),
             Event::Paste(s) => self.pasted(s),
-            Event::Job(msg) => self.job_event(msg),
             Event::Grep(msg) => self.grep_event(msg),
             Event::Lsp(msg) => self.lsp_event(msg),
+            // Nothing in the editor proper changes; skip the housekeeping.
+            Event::Term(id, ev) => return self.term_event(id, ev),
         }
         self.settle();
     }
@@ -595,17 +680,19 @@ impl Editor {
         let cur = self.cur();
         self.buf_mut().begin_undo(cur);
         self.msg = None;
+        if self.term_open {
+            return self.term_key(k);
+        }
         if self.confirm.is_some() {
             return self.confirm_key(k);
+        }
+        if self.asking_about_changes() {
+            return self.changed_key(k);
         }
         if self.picker.is_some() {
             return self.picker_key(k);
         }
-        // While a command is being typed under the output, only the keys
-        // the prompt has no use for scroll it.
-        let typing = self.mode == Mode::Command;
-        let scrolls = matches!(k, Key::PageUp | Key::PageDown | Key::Ctrl('b' | 'f' | 'y' | 'e'));
-        if (self.overlay || self.panel.is_some()) && (!typing || scrolls) && self.overlay_key(k) {
+        if self.panel.is_some() && self.overlay_key(k) {
             return;
         }
         if self.tree_focus && self.mode == Mode::Normal && self.tree.is_some() {
@@ -645,6 +732,7 @@ impl Editor {
         if self.mode != Mode::Insert {
             self.complete = None;
         }
+        self.ask_about_changes();
         self.lsp_sync();
         let rows = self.tree_rect.h as usize;
         if let Some(t) = &mut self.tree {
@@ -680,6 +768,9 @@ impl Editor {
     /// Bracketed paste: text arrives whole instead of as keystrokes.
     fn pasted(&mut self, text: String) {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        if self.term_open {
+            return self.term_paste(&text);
+        }
         if self.picker.is_some() {
             return self.picker_paste(&text);
         }

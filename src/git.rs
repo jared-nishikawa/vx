@@ -3,7 +3,7 @@
 
 use crate::buffer::{Buffer, Pos};
 use crate::editor::Editor;
-use crate::job::Panel;
+use crate::panel::Panel;
 use similar::{DiffTag, TextDiff};
 use std::path::Path;
 use std::process::{Command, Stdio};

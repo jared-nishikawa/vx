@@ -66,6 +66,17 @@ pub struct Buffer {
     pub hunks_for: Option<u64>,
     /// Parse tree for highlighting, when the language is known.
     pub syntax: Option<Syntax>,
+    /// The file's modification time and size when it was last read or
+    /// written, to notice another program changing it.
+    pub disk: Option<Stamp>,
+}
+
+pub type Stamp = (std::time::SystemTime, u64);
+
+/// A file's modification time and size, if it exists.
+pub fn stamp(path: &Path) -> Option<Stamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
 }
 
 fn wants_tabs(path: &Path) -> bool {
@@ -104,6 +115,7 @@ impl Buffer {
             hunks: Vec::new(),
             hunks_for: None,
             syntax: None,
+            disk: None,
         }
     }
 
@@ -117,6 +129,7 @@ impl Buffer {
             Err(e) => return Err(e),
         };
         buf.expandtab = !wants_tabs(&abs);
+        buf.disk = stamp(&abs);
         buf.path = Some(abs);
         buf.refresh_base();
         buf.detect_syntax();
@@ -142,6 +155,7 @@ impl Buffer {
         }
         if self.path.as_deref() == Some(target.as_path()) {
             self.saved = self.version;
+            self.disk = stamp(&target);
         }
         Ok((target, self.lines()))
     }
@@ -286,6 +300,24 @@ impl Buffer {
         if n == 0 || self.rope.char(n - 1) != '\n' {
             self.rope.insert_char(n, '\n');
         }
+    }
+
+    /// Make the text `new`, touching only the part that differs so the
+    /// change undoes like any other edit.
+    pub fn set_text(&mut self, new: &str) {
+        let mut new = new.to_string();
+        if !new.ends_with('\n') {
+            new.push('\n');
+        }
+        let old: Vec<char> = self.rope.chars().collect();
+        let new: Vec<char> = new.chars().collect();
+        let head = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+        let room = old.len().min(new.len()) - head;
+        let tail = old.iter().rev().zip(new.iter().rev()).take(room).take_while(|(a, b)| a == b).count();
+        let middle: String = new[head..new.len() - tail].iter().collect();
+        self.insert(head, &middle);
+        let at = head + middle.chars().count();
+        self.remove(at, at + old.len() - tail - head);
     }
 
     // ----- undo ----------------------------------------------------------

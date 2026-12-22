@@ -4,10 +4,13 @@
 use crate::buffer::{Buffer, Pos, char_width};
 use crate::editor::{Editor, Mode, Window};
 use crate::parse::VKind;
-use crate::job::{Job, JobState, Panel};
+use crate::panel::Panel;
 use crate::lsp::Complete;
 use crate::picker::{PickKind, Picker};
 use crate::tree::Tree;
+
+/// Red, green, blue.
+pub type Rgb = (u8, u8, u8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Style {
@@ -15,14 +18,18 @@ pub struct Style {
     pub fg: Option<u8>,
     pub bg: Option<u8>,
     pub bold: bool,
+    /// Exact colours (foreground, background) that take the place of
+    /// the indices; only the terminal pane has them.
+    pub rgb: (Option<Rgb>, Option<Rgb>),
+    pub underline: bool,
 }
 
 impl Style {
     const fn fg(c: u8) -> Style {
-        Style { fg: Some(c), bg: None, bold: false }
+        Style { fg: Some(c), bg: None, bold: false, rgb: (None, None), underline: false }
     }
     const fn on(fg: u8, bg: u8) -> Style {
-        Style { fg: Some(fg), bg: Some(bg), bold: false }
+        Style { fg: Some(fg), bg: Some(bg), bold: false, rgb: (None, None), underline: false }
     }
     const fn bold(mut self) -> Style {
         self.bold = true;
@@ -41,7 +48,7 @@ const YELLOW: u8 = 222;
 const GREEN: u8 = 114;
 const AQUA: u8 = 109;
 const BLUE: u8 = 75;
-const TEXT: Style = Style { fg: None, bg: None, bold: false };
+const TEXT: Style = Style { fg: None, bg: None, bold: false, rgb: (None, None), underline: false };
 const DIM: Style = Style::fg(245);
 const LINE_NR: Style = Style::fg(87);
 const LINE_NR_CUR: Style = Style::fg(87).bold();
@@ -56,11 +63,11 @@ const BAR_ACTIVE: Style = TEXT.bold();
 const SEPARATOR: Style = Style::on(WINDOW, WINDOW);
 const TREE_DIR: Style = Style::fg(BLUE).bold();
 const TREE_OPEN: Style = Style::fg(231).bold();
-const POPUP: Style = Style { fg: None, bg: Some(239), bold: false };
+const POPUP: Style = Style { fg: None, bg: Some(239), bold: false, rgb: (None, None), underline: false };
 const POPUP_BORDER: Style = Style::on(246, 239);
-const POPUP_SEL: Style = Style { fg: None, bg: Some(236), bold: false };
+const POPUP_SEL: Style = Style { fg: None, bg: Some(236), bold: false, rgb: (None, None), underline: false };
 const POPUP_MATCH: Style = Style::on(YELLOW, 239).bold();
-const OVERLAY: Style = Style { fg: None, bg: Some(236), bold: false };
+const OVERLAY: Style = Style { fg: None, bg: Some(236), bold: false, rgb: (None, None), underline: false };
 const OVERLAY_TITLE: Style = Style::on(NORMAL_FG, WINDOW);
 const STATUS: Style = Style::on(YELLOW, WINDOW);
 const STATUS_ERR: Style = Style::on(RED, WINDOW).bold();
@@ -212,14 +219,61 @@ pub fn render(ed: &Editor) -> Frame {
     }
     if let Some(p) = &ed.panel {
         text_panel(ed, &mut f, p);
-    } else if let (true, Some(job)) = (ed.overlay, &ed.job) {
-        output_overlay(ed, &mut f, job);
     }
     if let Some(p) = &ed.picker {
         picker(ed, &mut f, p);
     }
     f.shape = if ed.picker.is_some() || ed.mode == Mode::Insert || ed.mode == Mode::Command { CursorShape::Bar } else { CursorShape::Block };
+    if let (true, Some(t)) = (ed.term_open, &ed.terminal) {
+        terminal_pane(&mut f, t);
+    }
     f
+}
+
+/// The terminal pane: a title row, then the shell's screen, sitting on
+/// the status line.
+fn terminal_pane(f: &mut Frame, t: &crate::term::Terminal) {
+    use crate::term::Paint;
+    let screen = t.screen();
+    let rows = screen.rows.len();
+    let Some(y0) = f.h.checked_sub(rows + 1) else { return };
+    if y0 > 0 {
+        let top = y0 - 1;
+        f.fill(top, OVERLAY_TITLE);
+        let title = if t.title.is_empty() { " terminal".to_string() } else { format!(" terminal · {}", t.title) };
+        let hint = if screen.scrolled > 0 {
+            format!("{} lines back · PgDn returns · Ctrl-\\ hides ", screen.scrolled)
+        } else {
+            "PgUp looks back · Ctrl-\\ hides ".to_string()
+        };
+        let room = f.w.saturating_sub(hint.chars().count() + 2);
+        let title: String = title.chars().take(room).collect();
+        f.text(0, top, &title, OVERLAY_TITLE);
+        if f.w > hint.chars().count() {
+            f.text(f.w - hint.chars().count(), top, &hint, Style { fg: Some(245), ..OVERLAY_TITLE });
+        }
+    }
+    for (y, row) in screen.rows.iter().enumerate() {
+        for (x, cell) in row.iter().enumerate() {
+            let mut style = Style { bold: cell.bold, underline: cell.underline, ..TEXT };
+            match cell.fg {
+                Paint::Default => {}
+                Paint::Index(i) => style.fg = Some(i),
+                Paint::Rgb(r, g, b) => style.rgb.0 = Some((r, g, b)),
+            }
+            match cell.bg {
+                Paint::Default => {}
+                Paint::Index(i) => style.bg = Some(i),
+                Paint::Rgb(r, g, b) => style.rgb.1 = Some((r, g, b)),
+            }
+            // The second half of a wide character is not printed.
+            f.put(x, y0 + y, if cell.spacer { '\0' } else { cell.ch }, style);
+        }
+    }
+    f.cursor = screen.cursor.map(|(x, y, _)| (x as u16, (y0 + y) as u16));
+    if let Some((_, _, bar)) = screen.cursor {
+        f.shape = if bar { CursorShape::Bar } else { CursorShape::Block };
+    }
 }
 
 fn file_tree(ed: &Editor, f: &mut Frame, tree: &Tree) {
@@ -370,10 +424,6 @@ fn status_line(ed: &Editor, f: &mut Frame) {
         let visible: String = shown.chars().skip(skip).collect();
         let x = f.text(0, y, &visible, TEXT);
         f.cursor = Some((x as u16, y as u16));
-        // A command the shell pane refused says why beside the prompt.
-        if let Some((msg, true)) = &ed.msg {
-            f.text(x + 2, y, msg, Style::fg(RED));
-        }
         return;
     }
     if let Some(p) = ed.tree.as_ref().filter(|_| ed.tree_focus).and_then(|t| t.prompt.as_ref()) {
@@ -382,7 +432,7 @@ fn status_line(ed: &Editor, f: &mut Frame) {
         return;
     }
     f.fill(y, STATUS);
-    if let Some(tree) = ed.tree.as_ref().filter(|_| ed.tree_focus) {
+    if let Some(tree) = ed.tree.as_ref().filter(|_| ed.tree_focus && !ed.term_open) {
         let mut x = f.text(0, y, " TREE ", Style::on(NORMAL_BG, AQUA).bold());
         let shown = tree.selected().map_or(String::new(), |i| tree.relative(&i.path));
         x = f.text(x, y, &format!(" {shown} "), STATUS);
@@ -392,6 +442,7 @@ fn status_line(ed: &Editor, f: &mut Frame) {
         return;
     }
     let (label, colour) = match ed.mode {
+        _ if ed.term_open => ("TERMINAL", AQUA),
         Mode::Normal | Mode::Command => ("NORMAL", BLUE),
         Mode::Insert if ed.ins.replace => ("REPLACE", RED),
         Mode::Insert => ("INSERT", GREEN),
@@ -435,31 +486,6 @@ fn status_line(ed: &Editor, f: &mut Frame) {
     if len + x + 2 < f.w {
         f.text(f.w - len, y, &right, STATUS);
     }
-    // The last shell command: running, passed or failed.
-    if let Some(job) = &ed.job {
-        let places = if !job.running() && !ed.places.is_empty() {
-            let at = ed.place_at.map_or(String::new(), |i| format!("{}/", i + 1));
-            format!("  {at}{} places", ed.places.len())
-        } else {
-            String::new()
-        };
-        // Shorten the command until the whole thing fits.
-        let room = f.w.saturating_sub(x + len + 4);
-        let text = [32, 20, 12, 6]
-            .iter()
-            .map(|&max| format!("{}{places}", job.summary(max)))
-            .find(|t| t.chars().count() < room)
-            .unwrap_or_default();
-        let style = match job.state {
-            JobState::Running => Style::on(ORANGE, WINDOW),
-            JobState::Done(Some(0)) => Style::on(GREEN, WINDOW),
-            JobState::Done(_) => STATUS_ERR,
-        };
-        let jl = text.chars().count();
-        if jl > 0 && shown.is_none() {
-            f.text(f.w - len - jl - 1, y, &text, style);
-        }
-    }
 }
 
 /// The completion list, just below the cursor (above it near the bottom).
@@ -488,7 +514,7 @@ fn completions(f: &mut Frame, c: &Complete, cx: usize, cy: usize) {
     }
 }
 
-/// What the bottom panel shows: command output or a block of text.
+/// What the bottom panel shows.
 struct PanelView<'a> {
     title: String,
     state: String,
@@ -549,7 +575,7 @@ fn bottom_panel(ed: &Editor, f: &mut Frame, v: PanelView) {
     f.fill(top, OVERLAY_TITLE);
     let x = f.text(1, top, &format!("{} ", v.title), OVERLAY_TITLE.bold());
     let x = f.text(x + 1, top, &v.state, Style { fg: Some(v.colour), ..OVERLAY_TITLE });
-    let mut hint = String::from(if ed.mode == Mode::Command { if ed.shell_pane { "PgUp/PgDn scroll · Esc closes " } else { "PgUp/PgDn scroll · Esc puts the prompt away " } } else { "j/k scroll · any other key closes " });
+    let mut hint = String::from("j/k scroll · any other key closes ");
     if v.scroll > 0 {
         hint = format!("↑{} lines · {hint}", v.scroll);
     }
@@ -566,31 +592,7 @@ fn bottom_panel(ed: &Editor, f: &mut Frame, v: PanelView) {
         f.fill(y, OVERLAY);
         f.text(1, y, row, *style);
     }
-    // The cursor stays only for a command being typed underneath.
-    if ed.mode != Mode::Command {
-        f.cursor = None;
-    }
-}
-
-fn output_overlay(ed: &Editor, f: &mut Frame, job: &Job) {
-    let (state, colour) = match job.state {
-        JobState::Running => (format!("running {}s · Ctrl-c stops it", job.started.elapsed().as_secs()), ORANGE),
-        JobState::Done(Some(0)) => ("done".to_string(), GREEN),
-        JobState::Done(Some(code)) => (format!("exit {code}"), RED),
-        JobState::Done(None) => ("stopped".to_string(), RED),
-    };
-    let view = PanelView {
-        title: format!("! {}", job.cmd),
-        state,
-        colour,
-        count: job.line_count(),
-        line: &|i| job.line(i),
-        scroll: job.scroll,
-        empty: if job.running() { "(no output yet)" } else { "(no output)" },
-        note: if job.truncated { "output cut short · " } else { "" },
-        diff: false,
-    };
-    bottom_panel(ed, f, view);
+    f.cursor = None;
 }
 
 fn text_panel(ed: &Editor, f: &mut Frame, p: &Panel) {

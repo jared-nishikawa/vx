@@ -76,7 +76,7 @@ fn theme(lang: &str, name: &str) -> Option<Style> {
         if let Some(fg) = own.or_else(|| THEME.iter().find(|(n, _)| *n == name).map(|&(_, c)| c)) {
             // Comments sit on a slightly lighter background.
             let bg = (name == "comment").then_some(COMMENT_BG);
-            return Some(Style { fg, bg, bold: false });
+            return Some(Style { fg, bg, bold: false, rgb: (None, None), underline: false });
         }
         name = &name[..name.rfind('.')?];
     }

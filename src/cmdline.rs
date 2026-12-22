@@ -33,7 +33,6 @@ impl Editor {
             origin: (self.win().cur, self.win().top),
         });
         self.mode = Mode::Command;
-        self.shell_pane = false;
     }
 
     fn close_cmdline(&mut self) -> Option<CmdLine> {
@@ -49,54 +48,13 @@ impl Editor {
             return;
         };
         self.wild = None;
-        // The shell pane stays until Esc: its prompt survives an empty
-        // Backspace, and Ctrl-c stops a running command first.
-        let pane = kind == '!' && self.shell_pane;
-        let running = self.job.as_ref().is_some_and(|j| j.running());
-        let empty = self.cmd.as_ref().is_some_and(|c| c.text.is_empty());
         match key {
-            Key::Ctrl('c') if pane && running => {
-                if let Some(j) = &self.job {
-                    j.kill();
-                }
-            }
-            Key::Backspace if pane && empty => {}
-            Key::Esc | Key::Ctrl('c') if pane => {
-                self.close_cmdline();
-                self.overlay = false;
-                self.shell_pane = false;
-            }
             Key::Esc | Key::Ctrl('c') => self.cancel_cmdline(),
             Key::Enter => {
                 let Some(c) = self.close_cmdline() else { return };
-                // `:!cmd` and the `!` prompt are the same thing, so each
-                // one's history shows up in the other. A bare `!` or `!!`
-                // (show or rerun the last one) is not worth keeping.
-                let shell = match kind {
-                    '!' => Some(c.text.as_str()),
-                    ':' => c.text.strip_prefix('!'),
-                    _ => None,
-                };
-                match shell.map(str::trim) {
-                    Some("" | "!") => {}
-                    Some(shell) => {
-                        self.remember('!', shell);
-                        self.remember(':', &format!("!{shell}"));
-                    }
-                    None => self.remember(kind, &c.text),
-                }
+                self.remember(kind, &c.text);
                 if kind == ':' {
                     self.exec_ex(&c.text);
-                } else if kind == '!' {
-                    // Enter on an empty prompt just puts it away.
-                    if !c.text.trim().is_empty() {
-                        self.run_shell(&c.text);
-                    }
-                    // In the shell pane the prompt is ready again at once.
-                    if pane {
-                        self.open_cmdline('!', "");
-                        self.shell_pane = true;
-                    }
                 } else {
                     self.win_mut().cur = c.origin.0;
                     self.win_mut().top = c.origin.1;
@@ -133,7 +91,7 @@ impl Editor {
             Key::Down => self.history_step(false, true),
             Key::Ctrl('p') => self.history_step(true, false),
             Key::Ctrl('n') => self.history_step(false, false),
-            Key::Tab if kind == ':' || kind == '!' => self.complete_path(),
+            Key::Tab if kind == ':' => self.complete_path(),
             Key::Char(ch) => {
                 if let Some(c) = &mut self.cmd {
                     c.text.push(ch);
@@ -237,13 +195,8 @@ impl Editor {
     /// Tab on the command line completes a file name.
     fn complete_path(&mut self) {
         let Some(c) = &self.cmd else { return };
-        // The word being completed starts after the last space, or at the
-        // start of a shell command.
-        let start = match c.text.rfind(' ') {
-            Some(i) => i + 1,
-            None if c.kind == '!' => 0,
-            None => return,
-        };
+        // The word being completed starts after the last space.
+        let Some(start) = c.text.rfind(' ').map(|i| i + 1) else { return };
         let partial = &c.text[start..];
         let (dir, prefix) = match partial.rfind('/') {
             Some(i) => (&partial[..=i], &partial[i + 1..]),
@@ -298,8 +251,8 @@ impl Editor {
             }
             return;
         }
-        if let Some(cmd) = rest.strip_prefix('!') {
-            return self.run_shell(cmd);
+        if rest.starts_with('!') {
+            return self.error("Shell commands go in the terminal: <leader>o");
         }
         let name_len = rest.chars().take_while(|c| c.is_ascii_alphabetic()).count();
         let (mut name, mut args) = rest.split_at(name_len);
@@ -383,6 +336,7 @@ impl Editor {
                 let region = self.line_region(l1, l2);
                 self.apply_op(crate::parse::Op::Delete, region, None, 1);
             }
+            "term" | "terminal" => self.open_terminal(None),
             "s" => self.substitute(l1, l2, args),
             _ => self.error(format!("Not an editor command: {rest}")),
         }
@@ -478,9 +432,7 @@ impl Editor {
                 let name = b.name();
                 return self.error(format!("No write since last change: {name} (add ! to override)"));
             }
-        if let Some(job) = &self.job {
-            job.kill();
-        }
+        self.terminal = None;
         self.save_state();
         self.quit = true;
     }

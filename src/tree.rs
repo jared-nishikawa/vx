@@ -304,8 +304,7 @@ impl Editor {
                 (Key::Char('g'), Key::Char('g')) => tree.sel = tree.first(),
                 (Key::Char(' '), Key::Char('t')) => self.toggle_tree(),
                 (Key::Char(' '), Key::Char('c')) => self.cycle_focus(true),
-                (Key::Char(' '), Key::Char('o')) => self.show_output(),
-                (Key::Char(' '), Key::Char('r')) => self.save_and_rerun(),
+                (Key::Char(' '), Key::Char('o')) => self.open_terminal(None),
                 (Key::Char(' '), Key::Char('j')) => self.jump(true),
                 (Key::Char(' '), Key::Char('k')) => self.jump(false),
                 (Key::Char(' '), Key::Char('f')) => self.open_picker(crate::picker::PickKind::Files),
@@ -391,7 +390,6 @@ impl Editor {
             }
             Key::Char('q') => self.toggle_tree(),
             Key::Char(':') => self.open_cmdline(':', ""),
-            Key::Char('!') => self.open_cmdline('!', ""),
             _ => {}
         }
     }

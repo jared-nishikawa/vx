@@ -46,6 +46,11 @@ impl Key {
                 'h' => Key::Backspace,
                 'i' => Key::Tab,
                 'm' => Key::Enter,
+                // The terminal library reports Ctrl-\ ] ^ _ as Ctrl-4 5 6 7.
+                '4' => Key::Ctrl('\\'),
+                '5' => Key::Ctrl(']'),
+                '6' => Key::Ctrl('^'),
+                '7' => Key::Ctrl('_'),
                 c => Key::Ctrl(c),
             },
             KeyCode::Char(c) => Key::Char(c),
